@@ -1,12 +1,14 @@
 """Web dashboard: the `status` and `history` views in a browser, plus alerts.
 
-Nothing here can change a miner or the events database. Every request opens
-its own SQLite connection in read-only mode (``mode=ro``), so a bug in this
-module can at worst show the wrong thing, never send a command or write a row.
-That is also why there are no miner controls: the CLI cannot change the
-running supervisor's mind (its latches are in-memory, hydrated once at
-startup), and a web control that wrote to the events table would have exactly
-the same blind spot while looking far more authoritative.
+Nothing here can send a command to a miner. Every read opens its own SQLite
+connection in read-only mode (``mode=ro``), so a bug in a view can at worst
+show the wrong thing. There is one write to the events table: the **Clear**
+buttons on a latched miner. They record the same ``attention_cleared`` /
+``sleep_attention_cleared`` rows that ``clear-attention`` does, through a
+short-lived read-write connection, and the running supervisor picks those up
+on its next poll (``Watchdog.pick_up_clears``). Only miners that are latched
+right now are cleared, so the button cannot hand a healthy miner a fresh
+restart budget.
 
 The page can write three files: the email alert settings (see
 :mod:`minerwatch.alerts`), ``miners.yaml`` itself (see
@@ -44,6 +46,7 @@ from minerwatch.config import ConfigError
 from minerwatch.compat import ALLOW_REUSE_ADDRESS
 from minerwatch.models import Miner, State
 from minerwatch.schedule import is_working_time
+from minerwatch.sleeper import CLEARED_ACTION as SLEEP_CLEARED_ACTION
 from minerwatch.sleeper import SLEEP_ACTIONS, UNCERTAIN_ACTIONS, WAKE_ACTIONS
 
 logger = logging.getLogger("minerwatch")
@@ -335,6 +338,46 @@ LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 LOOPBACK_NAMES = ("localhost", "127.0.0.1", "[::1]")
 
 
+def clear_latches(db_path: str, fleet: "FleetState", miner_ids: "list[str]",
+                  who: str) -> dict[str, list[str]]:
+    """Release the latches of *miner_ids*, as ``clear-attention`` does.
+
+    Only a latch that is set right now is cleared, and only that family: a
+    watchdog clear also trims the restart budget, which a miner that is not
+    latched has no business getting back. Returns ``{miner: [families]}`` for
+    what was cleared.
+    """
+    from minerwatch.store import record_event
+    from minerwatch.models import Event
+
+    with _closing(open_readonly(db_path)) as ro, fleet._lock:
+        fleet.refresh(ro)
+        todo = {
+            m: [f for f, latch in (("watchdog", fleet.watchdog_latch),
+                                   ("sleep", fleet.sleep_latch)) if latch.get(m)]
+            for m in miner_ids
+        }
+    todo = {m: fams for m, fams in todo.items() if fams}
+    if not todo:
+        return {}
+    conn = sqlite3.connect(db_path, timeout=30.0)
+    try:
+        now = datetime.now(timezone.utc).isoformat()
+        for miner_id, families in todo.items():
+            if "watchdog" in families:
+                record_event(conn, Event(ts=now, miner=miner_id, state="unknown",
+                                         action="attention_cleared",
+                                         reason=f"cleared from the {who}"))
+            if "sleep" in families:
+                record_event(conn, Event(ts=now, miner=miner_id, state="unknown",
+                                         action=SLEEP_CLEARED_ACTION,
+                                         reason=f"manual clear from the {who}"))
+        conn.commit()
+    finally:
+        conn.close()
+    return todo
+
+
 def make_server(host: str, port: int, db_path: str, miners: dict[str, Miner],
                 poll_interval: int, alerts_path: str | None = None,
                 monitor: "alerts_mod.AlertMonitor | None" = None,
@@ -356,7 +399,9 @@ def make_server(host: str, port: int, db_path: str, miners: dict[str, Miner],
                     return self._send(204, b"", "image/x-icon")
                 if url.path == "/api/status":
                     with _closing(open_readonly(db_path)) as conn:
-                        return self._json(200, snapshot(conn, miners, poll_interval, fleet=fleet))
+                        snap = snapshot(conn, miners, poll_interval, fleet=fleet)
+                    snap["can_clear"] = self._refuse_remote() is None
+                    return self._json(200, snap)
                 if url.path == "/api/history":
                     miner_id = (query.get("miner") or [""])[0]
                     if miner_id not in miners:
@@ -403,6 +448,15 @@ def make_server(host: str, port: int, db_path: str, miners: dict[str, Miner],
             if url.path in ("/api/maintenance/start", "/api/maintenance/stop"):
                 try:
                     return self._maintenance_post(url.path)
+                except (BrokenPipeError, ConnectionResetError):
+                    return None
+                except Exception as exc:
+                    logger.exception("web: %s failed", url.path)
+                    return self._json(500, {"error": f"{type(exc).__name__}: {exc} "
+                                                     f"(full details in the console window)"})
+            if url.path == "/api/clear-attention":
+                try:
+                    return self._clear_post()
                 except (BrokenPipeError, ConnectionResetError):
                     return None
                 except Exception as exc:
@@ -498,6 +552,33 @@ def make_server(host: str, port: int, db_path: str, miners: dict[str, Miner],
             if not isinstance(body, dict):
                 raise ValueError("expected a JSON object")
             return body
+
+        # --- latch clearing -------------------------------------------------
+
+        def _clear_post(self):
+            refusal = self._refuse_write()
+            if refusal:
+                return self._json(403, {"error": refusal})
+            try:
+                body = self._read_body()
+            except (ValueError, TypeError) as exc:
+                return self._json(400, {"error": f"bad request: {exc}"})
+            wanted = body.get("miners")
+            if wanted == "all":
+                ids = list(miners)
+            elif isinstance(wanted, list) and wanted and all(isinstance(m, str) for m in wanted):
+                unknown = [m for m in wanted if m not in miners]
+                if unknown:
+                    return self._json(404, {"error": f"unknown miner(s): {', '.join(unknown)}"})
+                ids = wanted
+            else:
+                return self._json(400, {"error": 'miners must be "all" or a list of miner ids'})
+            who = f"dashboard ({self.client_address[0]})"
+            cleared = clear_latches(db_path, fleet, ids, who)
+            for miner_id, families in cleared.items():
+                logger.warning("%s: %s latch cleared from the %s", miner_id,
+                               " + ".join(families), who)
+            return self._json(200, {"ok": True, "cleared": cleared})
 
         # --- power maintenance ---------------------------------------------
 
@@ -977,11 +1058,18 @@ async function doRefresh() {
       : "No poll has ever been recorded in this database. Is the supervisor running with this config?"});
   }
   const latched = data.miners.filter(m => m.latches.length);
+  const clearBtn = (id, label) => data.can_clear ? `<button class="btn" data-clear="${esc(id)}">${label}</button>` : "";
+  if (latched.length > 1) {
+    banners.push({cls: "bad", html: `<b>${latched.length} miners are latched.</b> MinerWatch will not restart them until they are cleared. ` +
+      `Many latched at the same moment usually means a shared outage (power or network), not ${latched.length} broken miners.${clearBtn("all", "Clear all")}`});
+  }
   for (const m of latched) {
-    banners.push({cls: "bad", html: `<b>${esc(m.id)}</b> is latched (${esc(m.latches.join(" + "))}) since ${esc(when(m.latched_since))}, ${esc(ago(m.latched_since))}. MinerWatch will not act on it until cleared with <code>clear-attention</code>, which the supervisor picks up on its next poll.`});
+    banners.push({cls: "bad", html: `<b>${esc(m.id)}</b> is latched (${esc(m.latches.join(" + "))}) since ${esc(when(m.latched_since))}, ${esc(ago(m.latched_since))}. MinerWatch will not act on it until it is cleared` +
+      (data.can_clear ? ". Clearing takes effect on the supervisor's next poll." : ` with <code>clear-attention</code> (the Clear button works only on the MinerWatch PC itself, at http://localhost).`) + clearBtn(m.id, "Clear")});
   }
   $("banners").innerHTML = banners.map(b => `<div class="banner ${b.cls}">${b.html}</div>`).join("");
   for (const b of $("banners").querySelectorAll("[data-end]")) b.onclick = () => endMaintenance(b.dataset.end);
+  for (const b of document.querySelectorAll("[data-clear]")) b.onclick = (e) => { e.stopPropagation(); clearLatch(b.dataset.clear); };
   $("maintBtn").hidden = !(data.maintenance_editable || data.maintenance.length);
   if (!$("maint").hidden) renderMaintenance();
 
@@ -1007,15 +1095,31 @@ async function doRefresh() {
       <td class="num">${rate(m.ghs)}</td>
       <td>${m.maintenance ? pill("maintenance", "maint") : esc(m.window)}</td>
       <td>${["asleep","unsure"].includes(m.power) ? pill(m.power, m.power) : esc(m.power)}</td>
-      <td>${m.latches.length ? pill(m.latches.join(" + "), "latched") : "–"}</td>
+      <td>${m.latches.length ? pill(m.latches.join(" + "), "latched") + (data.can_clear ? ` <button class="btn" data-clear="${esc(m.id)}">Clear</button>` : "") : "–"}</td>
       <td title="${esc(m.last_seen)}">${esc(ago(m.last_seen) || "never")}</td>
       <td>${m.last_decision ? `${esc(m.last_decision.action)}<div class="why">${esc(ago(m.last_decision.ts))}</div>` : "–"}</td>
     </tr>`).join("");
   for (const tr of $("rows").querySelectorAll("tr")) tr.onclick = () => select(tr.dataset.id);
+  for (const b of $("rows").querySelectorAll("[data-clear]")) b.onclick = (e) => { e.stopPropagation(); clearLatch(b.dataset.clear); };
   if (selected) loadHistory();
 }
 
 function select(id) { selected = id; refresh(); }
+
+async function clearLatch(id) {
+  const all = id === "all";
+  const msg = (all ? "Clear the latch on every latched miner?" : `Clear the latch on ${id}?`) +
+    "\n\nThe watchdog gets its restart budget back and may restart " + (all ? "them" : "it") +
+    " on the next poll if " + (all ? "they are" : "it is") + " still not mining. " +
+    "If the cause (power, network, hardware) is not fixed, " + (all ? "they" : "it") + " will latch again.";
+  if (!confirm(msg)) return;
+  try {
+    const d = await post("api/clear-attention", {miners: all ? "all" : [id]});
+    const n = Object.keys(d.cleared).length;
+    $("updated").textContent = n ? `cleared ${n} latch${n === 1 ? "" : "es"}` : "nothing was latched";
+  } catch (err) { alert("Could not clear: " + err.message); }
+  refresh();
+}
 
 // ---- power maintenance --------------------------------------------------
 let lastData = null;
