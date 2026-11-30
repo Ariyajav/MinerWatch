@@ -249,7 +249,12 @@ python -m minerwatch -c miners.yaml clear-attention <miner|all>
 This releases both the watchdog and sleep latches and restores the retry
 budget. A running supervisor picks the clear up on its next poll (it logs
 `attention latch cleared`), so there is no need to stop and start the
-scheduled task. The restore is applied against that miner's own `max_restarts`;
+scheduled task.
+
+The dashboard does the same with the **Clear** button next to a latched miner
+(or **Clear all** when several are latched). It works when the page is opened
+on the MinerWatch PC itself as `http://localhost:8787`, the same rule as the
+configuration editor, unless `web` was started with `--allow-remote-settings`. The restore is applied against that miner's own `max_restarts`;
 trimming against a different value made clearing a no-op for any miner
 configured below the default, leaving restarts off permanently with nothing in
 the CLI to show it.
