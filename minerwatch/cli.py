@@ -178,6 +178,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     web.add_argument("--no-config-editor", action="store_true",
                      help="Do not show or edit miners.yaml on the page")
+    web.add_argument(
+        "--supervisor-log", default=os.path.join("logs", "minerwatch.log"), metavar="PATH",
+        help="The supervisor's log file, shown in the page's Log panel (default: "
+             "logs/minerwatch.log beside the config, where install-task.ps1 puts it). "
+             "Read only, from this PC only unless --allow-remote-settings.",
+    )
 
     hist = sub.add_parser(
         "history",
@@ -1050,9 +1056,10 @@ def cmd_web(args, config, conn) -> int:
     poll_interval, db_path, _, miners = config
     alerts_path = None if args.no_alerts else resolve_path(args.alerts_file, args.config)
     config_path = None if args.no_config_editor else os.path.abspath(args.config)
+    log_path = resolve_path(args.supervisor_log, args.config) if args.supervisor_log else None
     return serve(args.host, args.port, db_path, miners, poll_interval, alerts_path,
                  args.allow_remote_settings, config_path,
-                 maintenance_path=maint.manual_path(args.config))
+                 maintenance_path=maint.manual_path(args.config), log_path=log_path)
 
 
 #: Every subcommand name, used to tell a bare config path from a subcommand.

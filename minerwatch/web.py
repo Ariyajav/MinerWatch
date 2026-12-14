@@ -326,6 +326,131 @@ def _parse(ts: str | None) -> datetime | None:
 
 
 # ---------------------------------------------------------------------------
+# Detailed log
+# ---------------------------------------------------------------------------
+
+#: Most rows the event log view returns in one go. A day of 15s polls for the
+#: whole fleet is ~70 000 rows, far more than a page can usefully show; the
+#: filter and the period narrow it down, and CSV gets the larger cap.
+MAX_EVENT_ROWS = 2000
+MAX_EVENT_ROWS_CSV = 50000
+
+#: How much of the end of the supervisor's log file is read at most. The file
+#: rotates at 5 MB, so this is close to all of it, and it bounds the work a
+#: request can cause however the file grows.
+MAX_LOG_TAIL_BYTES = 4 * 1024 * 1024
+MAX_LOG_LINES = 5000
+
+
+def events(conn, miner_id: str | None, hours: float, include_polls: bool = False,
+           text: str = "", limit: int = MAX_EVENT_ROWS,
+           now: datetime | None = None) -> dict:
+    """Every recorded row for one miner (or all), newest first.
+
+    The detailed counterpart of :func:`history`: it keeps the routine poll
+    readings when *include_polls* is set, shows the hashrate of every row and
+    can filter on a piece of text in the miner, state, action or reason.
+    """
+    from minerwatch.cli import ACTION_MEANING
+
+    now = now or datetime.now(timezone.utc)
+    since = (now - timedelta(hours=hours)).isoformat()
+    sql = "SELECT id, ts, miner, state, action, reason, ghs FROM events WHERE ts >= ?"
+    args: list = [since]
+    if miner_id:
+        sql += " AND miner = ?"
+        args.append(miner_id)
+    if not include_polls:
+        placeholders = ",".join("?" for _ in POLL_ACTIONS)
+        sql += f" AND action IS NOT NULL AND action NOT IN ({placeholders})"
+        args.extend(POLL_ACTIONS)
+    if text:
+        # instr() rather than LIKE: no wildcard characters to escape.
+        needle = text.lower()
+        sql += (" AND (instr(lower(miner), ?) OR instr(lower(state), ?)"
+                " OR instr(lower(coalesce(action, '')), ?)"
+                " OR instr(lower(coalesce(reason, '')), ?))")
+        args.extend([needle] * 4)
+    sql += " ORDER BY ts DESC, id DESC LIMIT ?"
+    args.append(limit + 1)
+    rows = conn.execute(sql, args).fetchall()
+    truncated = len(rows) > limit
+    return {
+        "miner": miner_id or "all",
+        "hours": hours,
+        "polls": include_polls,
+        "truncated": truncated,
+        "limit": limit,
+        "rows": [
+            {"id": rid, "ts": ts, "miner": miner, "state": state, "action": action,
+             "ghs": ghs, "reason": reason or "",
+             "meaning": ACTION_MEANING.get(action, "") if action else ""}
+            for rid, ts, miner, state, action, reason, ghs in rows[:limit]
+        ],
+    }
+
+
+def events_csv(result: dict) -> str:
+    import csv
+    import io
+
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["ts_utc", "miner", "state", "action", "ghs", "reason"])
+    for r in result["rows"]:
+        writer.writerow([r["ts"], r["miner"], r["state"], r["action"] or "",
+                         "" if r["ghs"] is None else r["ghs"], r["reason"] or r["meaning"]])
+    return out.getvalue()
+
+
+def tail_log(path: str | None, lines: int, text: str = "") -> dict:
+    """The last *lines* lines of the supervisor's log file, optionally filtered.
+
+    Reads at most :data:`MAX_LOG_TAIL_BYTES` from the end, so a huge file
+    cannot stall the dashboard. When the current file holds fewer matching
+    lines than asked for, the previous rotation (``.1``) is read too, so a
+    filter right after a rotation still finds the lines before it.
+    """
+    if not path:
+        return {"available": False, "reason": "no log file is configured for the dashboard"}
+    files = [Path(path), Path(f"{path}.1")]
+    if not files[0].is_file():
+        return {"available": False, "path": str(files[0]),
+                "reason": f"{files[0]} does not exist. The scheduled task writes it; "
+                          "start the dashboard with --supervisor-log PATH if it is elsewhere."}
+    needle = text.lower()
+    found: list[str] = []
+    budget = MAX_LOG_TAIL_BYTES
+    read_from: list[str] = []
+    truncated = False
+    for f in files:
+        if len(found) >= lines or budget <= 0 or not f.is_file():
+            break
+        size = f.stat().st_size
+        with f.open("rb") as fh:
+            start = max(0, size - budget)
+            fh.seek(start)
+            data = fh.read(budget)
+        budget -= len(data)
+        chunk = data.decode("utf-8", errors="replace").splitlines()
+        if start > 0:
+            chunk = chunk[1:]  # the first line was cut by the seek
+            truncated = True
+        if needle:
+            chunk = [ln for ln in chunk if needle in ln.lower()]
+        found = chunk + found
+        read_from.append(str(f))
+    return {
+        "available": True,
+        "path": str(files[0]),
+        "files": read_from,
+        "lines": found[-lines:],
+        "more": len(found) > lines or truncated,
+        "note": "Times in this file are the host's local time.",
+    }
+
+
+# ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
 
@@ -383,7 +508,8 @@ def make_server(host: str, port: int, db_path: str, miners: dict[str, Miner],
                 monitor: "alerts_mod.AlertMonitor | None" = None,
                 allow_remote_settings: bool = False,
                 fleet: FleetState | None = None,
-                config_path: str | None = None) -> ThreadingHTTPServer:
+                config_path: str | None = None,
+                log_path: str | None = None) -> ThreadingHTTPServer:
     fleet = fleet or FleetState(miners)
 
     class Handler(BaseHTTPRequestHandler):
@@ -412,6 +538,10 @@ def make_server(host: str, port: int, db_path: str, miners: dict[str, Miner],
                         return self._json(400, {"error": "hours must be a number"})
                     with _closing(open_readonly(db_path)) as conn:
                         return self._json(200, history(conn, miner_id, hours))
+                if url.path == "/api/events":
+                    return self._events_get(query)
+                if url.path == "/api/log":
+                    return self._log_get(query)
                 if url.path == "/api/alerts":
                     if alerts_path is None:
                         return self._json(200, {"available": False})
@@ -552,6 +682,53 @@ def make_server(host: str, port: int, db_path: str, miners: dict[str, Miner],
             if not isinstance(body, dict):
                 raise ValueError("expected a JSON object")
             return body
+
+        # --- detailed log ---------------------------------------------------
+
+        def _events_get(self, query: dict):
+            miner_id = (query.get("miner") or ["all"])[0]
+            if miner_id == "all":
+                miner_id = None
+            elif miner_id not in miners:
+                return self._json(404, {"error": f"unknown miner {miner_id!r}"})
+            try:
+                hours = min(max(float((query.get("hours") or ["24"])[0]), 0.25), 24 * 31)
+            except ValueError:
+                return self._json(400, {"error": "hours must be a number"})
+            polls = (query.get("polls") or ["0"])[0] in ("1", "true", "yes")
+            text = (query.get("q") or [""])[0][:200]
+            as_csv = (query.get("format") or [""])[0] == "csv"
+            limit = MAX_EVENT_ROWS_CSV if as_csv else MAX_EVENT_ROWS
+            with _closing(open_readonly(db_path)) as conn:
+                result = events(conn, miner_id, hours, polls, text, limit)
+            if not as_csv:
+                return self._json(200, result)
+            body = events_csv(result).encode("utf-8")
+            name = f"minerwatch-{result['miner']}-{int(hours)}h.csv"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return None
+
+        def _log_get(self, query: dict):
+            # The log file can name addresses, users and error text from the
+            # miners' web pages, so it follows the same rule as the config:
+            # this PC only, unless --allow-remote-settings.
+            refusal = self._refuse_remote()
+            if refusal:
+                return self._json(403, {"available": False, "error": refusal})
+            if self.headers.get("X-MinerWatch") != "1":
+                return self._json(403, {"error": "missing X-MinerWatch header"})
+            try:
+                lines = min(max(int((query.get("lines") or ["500"])[0]), 10), MAX_LOG_LINES)
+            except ValueError:
+                return self._json(400, {"error": "lines must be a whole number"})
+            text = (query.get("q") or [""])[0][:200]
+            return self._json(200, tail_log(log_path, lines, text))
 
         # --- latch clearing -------------------------------------------------
 
@@ -719,7 +896,7 @@ class _closing:
 def serve(host: str, port: int, db_path: str, miners: dict[str, Miner],
           poll_interval: int, alerts_path: str | None = None,
           allow_remote_settings: bool = False, config_path: str | None = None,
-          maintenance_path: str | None = None) -> int:
+          maintenance_path: str | None = None, log_path: str | None = None) -> int:
     fleet = FleetState(miners, maintenance_path)
     # Read the history once before listening, so the first page load is not
     # the one that waits for it - and so a slow or unreadable database shows
@@ -742,7 +919,7 @@ def serve(host: str, port: int, db_path: str, miners: dict[str, Miner],
                                           functools.partial(snapshot, fleet=fleet),
                                           open_readonly)
     server = make_server(host, port, db_path, miners, poll_interval, alerts_path,
-                         monitor, allow_remote_settings, fleet, config_path)
+                         monitor, allow_remote_settings, fleet, config_path, log_path)
     shown = "localhost" if host in ("127.0.0.1", "::1") else host
     print(f"MinerWatch dashboard on http://{shown}:{server.server_address[1]}/")
     if host not in ("127.0.0.1", "::1", "localhost"):
@@ -753,6 +930,9 @@ def serve(host: str, port: int, db_path: str, miners: dict[str, Miner],
     if config_path is not None:
         print(f"Configuration: {config_path} can be edited on the page "
               f"(backups in {config_editor.backup_dir(config_path)}).")
+    if log_path is not None:
+        found = "" if Path(log_path).is_file() else " (not there yet)"
+        print(f"Detailed log: supervisor log file {log_path}{found}.")
     print("Ctrl+C to stop. The supervisor is not affected either way.")
     try:
         server.serve_forever()
@@ -864,6 +1044,18 @@ header .spacer { flex: 1; }
 #config pre .add { color: var(--ok); } #config pre .del { color: var(--bad); }
 #config details { margin-top: 10px; } #config summary { cursor: pointer; color: var(--muted); }
 #crestart { white-space: normal; }
+#log { margin: 12px 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+#log .tabs { display: flex; gap: 6px; margin: 8px 0; }
+#log .tabs .btn.on { border-color: var(--info); color: var(--info); font-weight: 600; }
+#log .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+#log input[type=search] { background: var(--panel); color: var(--text); border: 1px solid var(--line);
+  border-radius: 6px; padding: 3px 8px; min-width: 220px; }
+#log .wrap { max-height: 560px; overflow: auto; }
+#log td.ts { white-space: nowrap; font-variant-numeric: tabular-nums; }
+#log td.why { max-width: none; }
+#log pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; margin: 0;
+  overflow: auto; max-height: 560px; font: 12px/1.45 ui-monospace, Consolas, monospace; white-space: pre-wrap; }
+#log pre .lw { color: var(--warn); } #log pre .le { color: var(--bad); font-weight: 600; }
 #crestart code { background: var(--bg); padding: 1px 5px; border-radius: 4px; }
 </style>
 </head>
@@ -873,11 +1065,50 @@ header .spacer { flex: 1; }
   <span class="muted" id="updated">loading…</span>
   <span class="muted">refreshes every 15s</span>
   <span class="spacer"></span>
+  <button id="logBtn">Log</button>
   <button id="maintBtn" hidden>Maintenance</button>
   <button id="configBtn" hidden>Configuration</button>
   <button id="alertsBtn" hidden>Email alerts</button>
 </header>
 <main>
+  <section id="log" hidden>
+    <h2>Detailed log</h2>
+    <div class="tabs">
+      <button class="btn on" type="button" id="ltabEvents">Event log</button>
+      <button class="btn" type="button" id="ltabFile">Supervisor log file</button>
+    </div>
+    <div id="lEvents">
+      <div class="muted">Everything MinerWatch recorded in its database: every decision with its reason, and
+        with <b>Every poll</b> ticked, each reading too. Times are shown in this browser's time zone.</div>
+      <div class="bar">
+        <label>Miner <select id="lminer"><option value="all">All miners</option></select></label>
+        <label>Period <select id="lhours">
+          <option value="1">1 hour</option><option value="6">6 hours</option>
+          <option value="24" selected>24 hours</option><option value="72">3 days</option>
+          <option value="168">7 days</option><option value="720">30 days</option></select></label>
+        <label><input type="checkbox" id="lpolls"> Every poll</label>
+        <input type="search" id="lq" placeholder="Filter: restart, latched, 192.168…">
+        <button class="btn" type="button" id="lreload">Refresh</button>
+        <a class="btn" id="lcsv" href="#" download>Download CSV</a>
+        <span class="muted" id="lcount"></span>
+      </div>
+      <div class="wrap"><table class="dec"><thead><tr><th>When</th><th>Miner</th><th>State</th>
+        <th class="num">Hashrate</th><th>Action</th><th>Why</th></tr></thead>
+        <tbody id="lrows"></tbody></table></div>
+    </div>
+    <div id="lFile" hidden>
+      <div class="muted" id="lfpath"></div>
+      <div class="bar">
+        <label>Last <select id="lflines">
+          <option value="200">200 lines</option><option value="500" selected>500 lines</option>
+          <option value="2000">2000 lines</option><option value="5000">5000 lines</option></select></label>
+        <input type="search" id="lfq" placeholder="Filter: sxp-01, ERROR, reboot…">
+        <button class="btn" type="button" id="lfreload">Refresh</button>
+        <label><input type="checkbox" id="lffollow"> Follow (refresh every 15s)</label>
+      </div>
+      <pre id="lftext"></pre>
+    </div>
+  </section>
   <section id="maint" hidden>
     <h2>Power maintenance</h2>
     <div class="muted">While a window is active MinerWatch keeps reading the miners it covers, but sends
@@ -974,6 +1205,7 @@ header .spacer { flex: 1; }
   </div>
   <section id="detail" hidden>
     <div class="controls">
+      <button class="btn" type="button" id="dlog">Full log</button>
       <select id="hours">
         <option value="6">6 hours</option><option value="24" selected>24 hours</option>
         <option value="72">3 days</option><option value="168">7 days</option>
@@ -1041,6 +1273,7 @@ async function doRefresh() {
   }
   $("updated").textContent = "updated " + new Date().toLocaleTimeString();
   lastData = data;
+  fillMinerSelect(data.miners.map(m => m.id));
   const banners = [];
   for (const w of data.maintenance.filter(w => w.active)) {
     const until = w.recurring ? w.when : (w.end ? "until " + when(w.end) : "until it is ended");
@@ -1427,6 +1660,106 @@ $("configBtn").onclick = () => {
 window.addEventListener("beforeunload", (e) => {
   if (!$("config").hidden && dirty()) { e.preventDefault(); e.returnValue = ""; }
 });
+
+// ---- detailed log -------------------------------------------------------
+let logTab = "events", logSeq = 0, logTimer = null;
+function logOpen() { return !$("log").hidden; }
+function eventsQuery(fmt) {
+  const p = new URLSearchParams({miner: $("lminer").value, hours: $("lhours").value,
+    polls: $("lpolls").checked ? "1" : "0", q: $("lq").value.trim()});
+  if (fmt) p.set("format", fmt);
+  return "api/events?" + p.toString();
+}
+function fillMinerSelect(ids) {
+  const sel = $("lminer"), cur = sel.value;
+  const want = ["all", ...ids];
+  if ([...sel.options].map(o => o.value).join() === want.join()) return;
+  sel.innerHTML = `<option value="all">All miners</option>` + ids.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join("");
+  sel.value = want.includes(cur) ? cur : "all";
+}
+async function loadEvents() {
+  const seq = ++logSeq;
+  $("lcsv").href = eventsQuery("csv");
+  $("lcount").textContent = "loading…";
+  try {
+    const r = await fetch(eventsQuery(), {cache: "no-store"});
+    const d = await r.json();
+    if (seq !== logSeq) return;
+    if (!r.ok) throw new Error(d.error || r.status);
+    $("lcount").textContent = d.truncated ? `newest ${d.rows.length} rows (narrow the period or filter, or download the CSV for more)` : `${d.rows.length} rows`;
+    $("lrows").innerHTML = d.rows.length ? d.rows.map(e => `
+      <tr><td class="ts">${esc(when(e.ts))}</td><td>${esc(e.miner)}</td><td>${pill(e.state, stateCls(e.state))}</td>
+      <td class="num">${rate(e.ghs)}</td><td>${esc(e.action || "–")}</td>
+      <td class="why">${esc(e.reason)}${e.reason && e.meaning ? "<br>" : ""}<span class="muted">${esc(e.reason ? "" : e.meaning)}</span></td></tr>`).join("")
+      : `<tr><td colspan="6" class="muted">Nothing recorded in this period${$("lq").value.trim() ? " that matches the filter" : ""}.${$("lpolls").checked ? "" : " Tick Every poll to see the routine readings too."}</td></tr>`;
+  } catch (e) {
+    if (seq !== logSeq) return;
+    $("lcount").textContent = "";
+    $("lrows").innerHTML = `<tr><td colspan="6" class="bad">Could not load the event log: ${esc(e.message)}</td></tr>`;
+  }
+}
+function logLineCls(line) {
+  if (/\b(ERROR|CRITICAL)\b/.test(line)) return "le";
+  if (/\bWARNING\b/.test(line)) return "lw";
+  return "";
+}
+async function loadLogFile() {
+  const seq = ++logSeq;
+  const p = new URLSearchParams({lines: $("lflines").value, q: $("lfq").value.trim()});
+  try {
+    const d = await getJson("api/log?" + p.toString());
+    if (seq !== logSeq) return;
+    if (!d.available) {
+      $("lfpath").textContent = d.reason || d.error || "The log file is not available.";
+      $("lftext").textContent = "";
+      return;
+    }
+    $("lfpath").textContent = `${d.path} · ${d.lines.length} lines${d.more ? " (older lines not shown)" : ""} · ${d.note}`;
+    const pre = $("lftext");
+    const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+    pre.innerHTML = d.lines.length ? d.lines.map(l => { const c = logLineCls(l); return c ? `<span class="${c}">${esc(l)}</span>` : esc(l); }).join("\n")
+      : `<span class="muted">No lines${$("lfq").value.trim() ? " match the filter" : ""}.</span>`;
+    if (atBottom || !pre.dataset.seen) { pre.scrollTop = pre.scrollHeight; pre.dataset.seen = "1"; }
+  } catch (e) {
+    if (seq !== logSeq) return;
+    $("lfpath").textContent = e.message;
+    $("lftext").textContent = "";
+  }
+}
+function loadLog() { return logTab === "events" ? loadEvents() : loadLogFile(); }
+function showLogTab(tab) {
+  logTab = tab;
+  $("lEvents").hidden = tab !== "events";
+  $("lFile").hidden = tab !== "file";
+  $("ltabEvents").classList.toggle("on", tab === "events");
+  $("ltabFile").classList.toggle("on", tab === "file");
+  loadLog();
+}
+function openLog(minerId) {
+  $("log").hidden = false;
+  if (minerId) { if (![...$("lminer").options].some(o => o.value === minerId)) fillMinerSelect([minerId]); $("lminer").value = minerId; }
+  showLogTab("events");
+  $("log").scrollIntoView({behavior: "smooth", block: "start"});
+}
+$("logBtn").onclick = () => { if (logOpen()) { $("log").hidden = true; } else { openLog(null); } };
+$("ltabEvents").onclick = () => showLogTab("events");
+$("ltabFile").onclick = () => showLogTab("file");
+$("dlog").onclick = () => openLog(selected);
+["lminer", "lhours", "lpolls"].forEach(id => $(id).onchange = loadEvents);
+$("lreload").onclick = loadEvents;
+$("lflines").onchange = loadLogFile;
+$("lfreload").onclick = loadLogFile;
+let filterTimer = null;
+function debounced(fn) { clearTimeout(filterTimer); filterTimer = setTimeout(fn, 350); }
+$("lq").oninput = () => debounced(loadEvents);
+$("lfq").oninput = () => debounced(loadLogFile);
+setInterval(() => { if (logOpen() && logTab === "file" && $("lffollow").checked) loadLogFile(); }, 15000);
+// A bookmark to http://localhost:8787/#log (or #log=sxp-01, or #logfile) opens the panel directly.
+(function openFromHash() {
+  const m = location.hash.match(/^#log(file)?(?:=(.+))?$/);
+  if (!m) return;
+  if (m[1]) { $("log").hidden = false; showLogTab("file"); } else openLog(m[2] ? decodeURIComponent(m[2]) : null);
+})();
 
 refresh();
 loadAlerts(false);
