@@ -225,6 +225,24 @@ The file holds the miners' web passwords, so the editor is available only
 from the PC running `web` (opened as `http://localhost`), unless `web` is
 started with `--allow-remote-settings`. `--no-config-editor` turns it off.
 
+### Detailed log
+
+Click **Log** on the page, or **Full log** next to a miner's chart, for two views:
+
+- **Event log**: every row MinerWatch recorded in its database, newest first, for one miner
+  or all of them, over 1 hour to 30 days. Decisions are shown with their full reason. Tick
+  **Every poll** to include each reading and its hashrate as well. The filter box matches
+  any text in the miner, state, action or reason, and **Download CSV** saves what is shown
+  (up to 50 000 rows, times in UTC).
+- **Supervisor log file**: the last 200 to 5000 lines of the supervisor's own log, with
+  a filter and an optional 15-second follow. It reads `logs/minerwatch.log` beside the
+  config, where `install-task.ps1` writes it; pass `--supervisor-log PATH` to `web` if
+  yours is elsewhere. Like the config, it is shown only on the PC running `web`
+  (opened as `http://localhost`) unless `--allow-remote-settings` is given.
+
+`http://localhost:8787/#log=sxp-01` opens the event log for one miner directly, and
+`#logfile` opens the log file.
+
 Equivalently `python -m minerwatch ...`. The historic form
 `python -m minerwatch miners.yaml` still works and means `run`.
 
